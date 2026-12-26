@@ -1,14 +1,48 @@
 import './style.css'
-import { $, $$, icon, button, info, categories, escape } from './ui.js'
+import { $, $$, icon, button, info, categories, escape, channelNames } from './ui.js'
 import { layout } from './layout.js'
-import { preset, presets, makeNode, validate, initialView } from './graph.js'
-import { specs } from './engine.js'
+import {
+  preset,
+  presets,
+  makeNode,
+  initialView,
+  withOptionalInputs,
+  sources,
+  layerSources,
+  defaultPreset,
+  projectLinkBytes,
+} from './graph.js'
+import { specs, channelKeys } from './engine.js'
 import { themes } from './surface.js'
 import { readHeight } from './textures.js'
 import { editor } from './editor.js'
 import { preview } from './preview.js'
 import { inspector, histogram, slider, controls } from './inspector.js'
 import { save, saved, fromHash } from './storage.js'
+import { brushDialog } from './brush.js'
+import './simulation.css'
+import './curve.css'
+import './groups.css'
+import {
+  visibleNodes,
+  toTemplate,
+  instantiate,
+  unpack,
+  parentOf,
+  inlets,
+  removeNode,
+  signalId,
+  rootId,
+  ports,
+} from './groups.js'
+import {
+  groupInspector,
+  exposeControls,
+  groupLibrary,
+  saveTemplate,
+  packDialog,
+  renameNode,
+} from './group-ui.js'
 
 layout()
 const view = preview($('#terrain'), $('#axes'))
@@ -17,8 +51,8 @@ const popup = $('#popup'),
   file = $('#file')
 const worker = () => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
 const runner = worker()
-let project = preset(),
-  activeId = 'erosion',
+let project = preset(defaultPreset),
+  activeId = 'weather',
   size = 512,
   dragging,
   queued,
@@ -28,11 +62,27 @@ let project = preset(),
   toastTimer,
   replaceId
 let grid = true
+let scene,
+  stage = 'result',
+  overlayId = null,
+  sceneSize = 0
 const undo = [],
   redo = []
 const current = () => project.nodes.find((n) => n.id === activeId)
+let openGroupId = null,
+  peek = null
+const opened = (p = project) => p.nodes.find((n) => n.id === openGroupId && n.type === 'group')
+let portLabels = new Map()
+const scoped = () => ({
+  ...project,
+  nodes: visibleNodes(project, openGroupId),
+  inputNames: portLabels,
+  output: peek ?? opened()?.result ?? project.output,
+})
+const display = () => (peek ? { ...project, output: signalId(project, peek) } : project)
 const graph = editor({
-  get: () => project,
+  get: scoped,
+  onOpen: openGroup,
   active: () => activeId,
   select,
   act,
@@ -67,18 +117,27 @@ function run() {
   }
   queued = false
   busy = true
-  runner.postMessage({ id: job, project, size })
+  runner.postMessage({ id: job, project, size, target: peek })
 }
 runner.onmessage = ({ data }) => {
+  if (data.comparison) {
+    if (data.id === job && scene) {
+      scene.classic = data.comparison
+      $('[data-stage=classic]').disabled = false
+      if (stage === 'classic') drawScene()
+    }
+    return
+  }
   busy = false
   if (data.id === job) {
     if (data.error) {
       status('Ошибка', 'failed')
       notify(data.error)
     } else {
-      view.setMap(data.map, data.size)
+      scene = data.scene
+      sceneSize = data.size
+      drawScene()
       graph.paint(data.thumbs)
-      histogram(data.map)
       $('#timing').innerHTML =
         icon('Timer', 14) +
         ' ' +
@@ -88,6 +147,116 @@ runner.onmessage = ({ data }) => {
     }
   }
   if (queued) run()
+}
+function drawScene() {
+  if (!scene) return
+  const mask = overlayId
+    ? scene.masks.get(overlayId)
+    : (scene.hydro?.[stage] ?? scene.erosion?.[stage] ?? scene.cover?.[stage])
+  if (
+    !mask &&
+    !scene[stage] &&
+    !(stage === 'classic' && scene.before && scene.erosion && !scene.maskedErosion)
+  )
+    stage = 'result'
+  if (overlayId && !mask) overlayId = null
+  const base =
+    (['before', 'eroded', 'classic', 'settled'].includes(stage) && scene[stage]) ||
+    (stage === 'sediment' && scene.settled) ||
+    scene.map
+  const deepSea = !!scene.hydro?.ocean
+  const gain = stage === 'depth' ? (deepSea ? 10 : 100) : stage === 'sediment' ? 12 : 1
+  const actualOverlay = mask && gain !== 1 ? mask.map((v) => Math.min(1, v * gain)) : mask
+  view.setMap(
+    base,
+    sceneSize,
+    !mask && (stage === 'result' || (scene.sharedOcean && ['before', 'eroded'].includes(stage)))
+      ? scene.water
+      : null,
+    actualOverlay,
+    scene.seaLevel,
+  )
+  histogram(actualOverlay ?? base)
+  const maskName = overlayId
+    ? (project.nodes.find((n) => n.id === overlayId)?.label ?? 'Маска')
+    : (channelNames[stage] ?? 'Маска')
+  $('#hist strong').textContent = mask ? maskName : 'Распределение высот'
+  const units = !mask
+    ? ['0 м', '600 м', '1 200 м']
+    : stage === 'sediment'
+      ? ['0 м', '50 м', '≥100 м']
+      : stage === 'depth'
+        ? deepSea
+          ? ['0 м', '60 м', '≥120 м']
+          : ['0 м', '6 м', '≥12 м']
+        : ['0%', '50%', '100%']
+  $$('#hist .ticks span').forEach((el, i) => (el.textContent = units[i]))
+  $('#compare').hidden = !scene.before || !!mask
+  $('[data-stage=classic]').hidden = !scene.erosion || scene.maskedErosion
+  $('[data-stage=eroded]').hidden = !scene.eroded
+  $('[data-stage=settled]').hidden = !scene.settled
+  $('[data-stage=classic]').disabled = !scene.classic
+  const coast = deepSea && !scene.erosion && !scene.cover
+  $('[data-stage=before]').textContent = coast ? 'Дно' : 'До'
+  $('[data-stage=before]').title = coast ? 'Показать рельеф под водой' : 'Исходный вход симуляции'
+  $('[data-stage=settled]').textContent = scene.sharedOcean ? 'Дно' : 'Осаждение'
+  $('[data-stage=settled]').title = scene.sharedOcean ? 'С наносами, без воды' : 'После осаждения'
+  $('[data-stage=result]').textContent = scene.sharedOcean
+    ? 'С наносами'
+    : coast
+      ? 'С океаном'
+      : scene.water
+        ? 'С водой'
+        : 'Итог'
+  for (const btn of $$('#compare button')) btn.classList.toggle('on', btn.dataset.stage === stage)
+  $('#leave-mask').hidden = !mask
+  $('#layers span').textContent = mask ? maskName : 'Слои'
+  $('#layers').classList.toggle('active-layer', !!mask)
+  $('#layers').hidden = !(scene.hydro || scene.erosion || scene.cover || scene.masks.size)
+  $('#view-info').hidden = !!scene.before || !!mask
+}
+function setStage(key, id = null) {
+  stage = key
+  overlayId = id
+  drawScene()
+}
+for (const btn of $$('#compare button')) btn.onclick = () => setStage(btn.dataset.stage)
+$('#leave-mask').onclick = () => setStage('result')
+function channelList() {
+  const targets = layerSources(display())
+  return Object.keys(channelNames).flatMap((key) => {
+    return targets[key] ? [{ key, target: targets[key], name: channelNames[key] }] : []
+  })
+}
+$('#layers').onclick = (e) => {
+  const items = [['Mountain', 'Рельеф', () => setStage('result'), !overlayId && stage === 'result']]
+  for (const { key, name } of channelList()) items.push(['Layers2', name, () => setStage(key), stage === key])
+  const named = new Set()
+  const visible = scoped().nodes
+  for (const g of visible.filter((n) => n.type === 'group'))
+    for (const o of g.outlets ?? []) {
+      const id = signalId(project, o.id)
+      if (!scene.masks.has(id)) continue
+      named.add(id)
+      items.push([
+        'Workflow',
+        (g.label ?? 'Группа') + ' · ' + o.name,
+        () => setStage('result', id),
+        overlayId === id,
+      ])
+    }
+  for (const [id] of scene.masks) {
+    if (named.has(id)) continue
+    const n = visible.find((n) => n.id === id)
+    if (n)
+      items.push([
+        info[n.type][1],
+        n.label ?? info[n.type][0],
+        () => setStage('result', id),
+        overlayId === id,
+      ])
+  }
+  menu(e.currentTarget, items)
 }
 runner.onerror = (e) => {
   busy = false
@@ -100,8 +269,8 @@ function historyButtons() {
   $('#redo').disabled = !redo.length
 }
 function remember(previous) {
-  if (location.hash.startsWith('#project='))
-    history.replaceState(null, '', location.pathname + location.search)
+  if (location.hash.startsWith('#project=') || new URLSearchParams(location.search).has('preset'))
+    history.replaceState(null, '', location.pathname)
   undo.push(previous)
   if (undo.length > 50) undo.shift()
   redo.length = 0
@@ -113,7 +282,7 @@ function act(change, fit = false, calc = true) {
   const next = structuredClone(project)
   try {
     change(next)
-    validate(next)
+    withOptionalInputs(next)
   } catch (e) {
     notify(e.message)
     return false
@@ -147,8 +316,70 @@ function restore(from, to) {
   render(true)
   build()
 }
+function openGroup(id, childId) {
+  commit()
+  graph.cancel()
+  const group = project.nodes.find((n) => n.id === id)
+  const first = group?.bindings[0]?.id
+  activeId = childId ?? (id ? (group.members.includes(first) ? first : group.result) : openGroupId)
+  openGroupId = id
+  const rebuild = !!peek
+  peek = null
+  setStage('result')
+  render(true)
+  $('#scroll').scrollTop = 0
+  if (rebuild) build()
+}
+$('#exit-group').onclick = () => openGroup(parentOf(project, openGroupId)?.id ?? null, openGroupId)
+$('#exit-preview').onclick = () => showOutput(null)
+function jumpTo(id, key) {
+  openGroup(parentOf(project, id).id, id)
+  if (key && $('#expose-key')) {
+    $('#expose-key').value = key
+    $('#expose-key').onchange()
+    $('#slider-' + key)?.focus({ preventScroll: true })
+  }
+}
+const saveCurrent = (node) => saveTemplate(dialog, project, node, notify)
+const packCurrent = () => packDialog(dialog, project, activeId, { act, select, notify, scope: openGroupId })
 function pane() {
-  inspector(current(), { act, edit, commit, menu: nodeMenu, importImage, showOutput, output: project.output })
+  if (current().type === 'group')
+    groupInspector(project, current(), {
+      dialog,
+      jumpTo,
+      showOutput,
+      preview: peek,
+      act,
+      edit,
+      commit,
+      menu: nodeMenu,
+      open: openGroup,
+      save: saveCurrent,
+    })
+  else
+    inspector(current(), {
+      act,
+      edit,
+      commit,
+      menu: nodeMenu,
+      importImage,
+      showOutput,
+      output: display().output,
+      project,
+      addMask,
+      select,
+      paint,
+      showMask: (id) => setStage('result', id),
+    })
+  if (opened())
+    exposeControls(opened(), current(), {
+      act,
+      project,
+      dialog,
+      preview: peek,
+      restorePreview: () => showOutput(null),
+      save: saveCurrent,
+    })
 }
 function select(id) {
   commit()
@@ -164,70 +395,240 @@ function render(fit = false) {
   $('#matname').textContent = themes[theme]
   $('.sphere').dataset.theme = theme
   view.lighting(az, el, vertical)
-  if (!current()) activeId = project.output
+  if (!opened()) openGroupId = null
+  const visible = visibleNodes(project, openGroupId)
+  portLabels = new Map(
+    visible
+      .filter((n) => n.type === 'group')
+      .map((g) => [g.id, inlets(project, g).map((n, i) => n.label || 'Вход ' + (i + 1))]),
+  )
+  if (
+    peek &&
+    !visible.some((n) => n.id === peek || (n.type === 'group' && ports(n).some((o) => o.id === peek)))
+  )
+    peek = null
+  const scope = scoped()
+  if (!scope.nodes.some((n) => n.id === activeId)) activeId = rootId(scope.output)
+  $('#exit-group').hidden = !opened()
+  const parent = parentOf(project, openGroupId)
+  $('#exit-group').textContent = '← ' + (parent?.label ?? 'Весь граф')
+  $('#exit-preview').hidden = !peek
+  $('#exit-preview').textContent = '← Вся сцена'
   $('#name').textContent = project.name
   document.title = project.name + ' · Strata'
   $('#seed').value = project.seed
-  const total = project.nodes.length
+  const total = scope.nodes.length
   const suffix = new Intl.PluralRules('ru').select(total)
   $('#count').innerHTML =
     icon('Workflow', 14) + ' ' + total + ' ' + { one: 'узел', few: 'узла', many: 'узлов' }[suffix]
-  $('#view-node').textContent = info[project.nodes.find((n) => n.id === project.output).type][0]
+  const shown = project.nodes.find((n) => n.id === display().output)
+  $('#view-node').textContent = shown.label ?? info[shown.type][0]
   $('#resolution span').textContent = size + ' × ' + size
+  $('#main').classList.toggle(
+    'has-masks',
+    project.nodes.some((n) => specs[n.type].category === 'Masks'),
+  )
   historyButtons()
   graph.render(fit)
   pane()
 }
-function showOutput(id) {
+function showOutput(id, temporary = false) {
+  setStage('result')
+  if (temporary || opened() || id === null || id.includes(':')) {
+    peek = peek === id ? null : id
+    render()
+    build()
+    return
+  }
+  if (peek) {
+    peek = null
+    render()
+    build()
+  }
   if (project.output !== id) act((p) => (p.output = id))
   else graph.highlight()
 }
+function firstNode(p) {
+  const path = sources(p)
+  const initial = path.cliffs?.id ?? path.sediment?.id ?? path.evolution?.id ?? path.erosion?.id
+  const nodes = visibleNodes(p)
+  if (nodes.some((n) => n.id === 'weather' && n.type === 'group')) return 'weather'
+  if (nodes.some((n) => n.id === 'coast' && n.type === 'group')) return 'coast'
+  return (
+    nodes.find((n) => n.id === initial || (n.type === 'group' && n.members.includes(initial)))?.id ??
+    nodes.find((n) => n.type === 'group')?.id ??
+    p.output
+  )
+}
 function load(p) {
-  validate(p)
-  activeId = p.nodes.find((n) => n.type === 'erosion')?.id || p.output
+  withOptionalInputs(p)
+  openGroupId = peek = null
+  stage = 'result'
+  overlayId = null
+  activeId = firstNode(p)
   act((n) => {
     delete n.view
     Object.assign(n, p)
   }, true)
   view.reset()
 }
-function insert(type, pos, image, copy) {
+function insert(type, pos, image, copy, template) {
+  if (type === 'group' && copy) template = toTemplate(project, current())
   let x = pos?.[0] ?? current().x + 207,
     y = pos?.[1] ?? current().y
-  const n = makeNode(type, Math.round(x), Math.round(y))
+  let n = makeNode(type, Math.round(x), Math.round(y))
   if (image) n.image = image
   if (copy) {
+    if (current().label) n.label = current().label
     n.params = { ...current().params }
     n.inputs = [...current().inputs]
+    if (current().strokes) n.strokes = structuredClone(current().strokes)
   }
+  const branch = specs[type].category === 'Masks'
+  if (branch && !pos) n.y += 172
+  if (type === 'inlet' && !pos) n.x = Math.min(...scoped().nodes.map((t) => t.x)) - 207
   if (
     act((p) => {
       const src = p.nodes.find((t) => t.id === activeId)
-      if (!copy && n.inputs.length) {
+      const owner = opened(p)
+      const visible = visibleNodes(p, openGroupId)
+      if (template) {
+        n = instantiate(p, template, n.x, n.y, copy ? src.inputs : src.id)
+        if (!copy && src.type === 'group') {
+          // Match additional named ports, leaving unrelated inputs unconnected.
+          inlets(p, n).forEach((input, i) => {
+            if (i)
+              n.inputs[i] =
+                ports(src)
+                  .slice(1)
+                  .find((o) => o.name === input.label)?.id ?? null
+          })
+        }
+      }
+      if (!copy && n.inputs.length && type !== 'paint') {
         n.inputs[0] = src.id
-        if (!pos) {
-          for (const other of p.nodes) {
+        if (type === 'channel') {
+          const sim = [src, ...Object.values(sources(p))].find(
+            (s) => specs[s.type].outputs && visible.some((n) => n.id === s.id),
+          )
+          if (sim) {
+            n.inputs[0] = sim.id
+            n.params.channel = channelKeys.indexOf(specs[sim.type].outputs[0])
+            if (sim.type === 'sediment') n.params.gain = 12
+          }
+        }
+        if (!pos && !branch) {
+          for (const other of visible) {
             other.inputs = other.inputs.map((id) => (id === src.id ? n.id : id))
             if (other.x >= x - 50) other.x += 207
           }
         }
       }
-      while (p.nodes.some((a) => Math.abs(a.x - n.x) < 170 && Math.abs(a.y - n.y) < 150)) n.y += 172
-      p.nodes.push(n)
-      if (!copy && (src.id === p.output || !n.inputs.length || pos)) p.output = n.id
+      while (visible.some((a) => Math.abs(a.x - n.x) < 170 && Math.abs(a.y - n.y) < 150)) n.y += 172
+      if (!template) p.nodes.push(n)
+      if (owner) {
+        if (type === 'inlet') {
+          owner.inputs.push(null)
+          n.label = 'Вход ' + owner.inputs.length
+        }
+        owner.members.push(n.id)
+        if (!branch && !copy && !pos && n.inputs.length && src.id === owner.result) owner.result = n.id
+      } else if (!branch && !copy && (src.id === p.output || !n.inputs.length || pos)) p.output = n.id
     }, true)
-  )
+  ) {
     select(n.id)
+    if (branch) {
+      stage = 'result'
+      overlayId = n.id
+    }
+  }
 }
 function remove() {
-  if (project.nodes.length === 1) return notify('Оставьте хотя бы один узел')
-  const id = activeId
-  act((p) => {
-    const src = current().inputs[0] || null
-    p.nodes = p.nodes.filter((n) => n.id !== id)
-    for (const n of p.nodes) n.inputs = n.inputs.map((v) => (v === id ? src : v))
-    if (p.output === id) p.output = src || p.nodes.at(-1).id
-  }, true)
+  act((p) => removeNode(p, activeId), true)
+}
+function paint(node, onSave) {
+  if (!scene) return notify('Дождитесь первого расчёта')
+  const backdrop = scene.eroded ?? scene.map
+  const base = scene.masks.get(signalId(project, node.inputs[0]))
+  brushDialog({
+    node,
+    backdrop,
+    base,
+    size: sceneSize,
+    notify,
+    save: (strokes) => {
+      if (onSave) return onSave(strokes)
+      if (act((p) => (p.nodes.find((n) => n.id === node.id).strokes = strokes))) {
+        stage = 'result'
+        overlayId = null
+      }
+    },
+  })
+}
+function addMask(anchor, index) {
+  const target = current()
+  const ref = target.inputs[index]
+  const source = project.nodes.find((n) => n.id === rootId(ref))
+  const connect = (id) => act((p) => (p.nodes.find((n) => n.id === target.id).inputs[index] = id), true)
+  function create(type) {
+    const n = makeNode(type, target.x - 103, target.y + 172)
+    if (type === 'smart') n.inputs[0] = target.inputs[0]
+    if (type === 'paint' && source) n.inputs[0] = ref
+    while (scoped().nodes.some((a) => Math.abs(a.x - n.x) < 170 && Math.abs(a.y - n.y) < 150)) n.x -= 207
+    const apply = (strokes) => {
+      if (strokes) n.strokes = strokes
+      if (
+        act((p) => {
+          p.nodes.push(n)
+          opened(p)?.members.push(n.id)
+          p.nodes.find((t) => t.id === target.id).inputs[index] = n.id
+        }, true)
+      ) {
+        stage = 'result'
+        overlayId = type === 'smart' ? n.id : null
+        if (type === 'smart') select(n.id)
+      }
+    }
+    if (type === 'paint') paint(n, apply)
+    else apply()
+  }
+  const items = []
+  if (source) {
+    items.push(
+      ['Eye', 'Показать маску', () => setStage('result', signalId(project, ref))],
+      [
+        'SlidersHorizontal',
+        'Открыть узел',
+        () => {
+          select(source.id)
+          setStage('result', signalId(project, ref))
+        },
+      ],
+    )
+    if (source.type === 'paint') items.push(['Paintbrush', 'Изменить кистью', () => paint(source)])
+    items.push(['Unlink', 'Отключить', () => connect(null)])
+  }
+  if (source?.type !== 'paint')
+    items.push(['Paintbrush', source ? 'Уточнить кистью' : 'Нарисовать кистью', () => create('paint')])
+  items.push(['WandSparkles', 'Умная маска', () => create('smart')])
+  for (const g of scoped().nodes.filter((n) => n.type === 'group')) {
+    for (const o of ports(g).slice(1))
+      items.push(['Workflow', (g.label ?? 'Группа') + ' · ' + o.name, () => connect(o.id), ref === o.id])
+  }
+  const choices = scoped().nodes.filter(
+    (n) => n.id !== target.id && (specs[n.type].category === 'Masks' || n.type === 'import'),
+  )
+  if (choices.length)
+    items.push(
+      'Подключить',
+      ...choices.map((n, i) => [
+        info[n.type][1],
+        info[n.type][0] + ' · ' + (i + 1),
+        () => connect(n.id),
+        n === source,
+      ]),
+    )
+  menu(anchor, items)
 }
 
 function close() {
@@ -277,11 +678,62 @@ function menu(anchor, items) {
     }
 }
 function nodeMenu(e) {
+  const isGroup = current().type === 'group'
   menu(e.currentTarget === $('#more') ? e.currentTarget : e, [
-    ['Eye', 'Использовать как выход', () => showOutput(activeId), activeId === project.output],
-    ['Copy', 'Дублировать', () => insert(current().type, null, current().image, true)],
-    ['Unlink', 'Отключить входы', () => act((p) => p.nodes.find((n) => n.id === activeId).inputs.fill(null))],
-    ['Trash2', 'Удалить узел', remove],
+    [
+      'Eye',
+      opened() ? 'Показать узел' : 'Использовать как выход',
+      () => showOutput(activeId),
+      activeId === display().output,
+    ],
+    ['Pencil', 'Переименовать', () => renameNode(dialog, current(), act)],
+    ...(isGroup
+      ? [
+          ['Workflow', 'Открыть группу', () => openGroup(activeId)],
+          ['Save', 'Сохранить группу', () => saveCurrent(current())],
+          [
+            'Layers3',
+            'Разгруппировать',
+            () => {
+              let id
+              if (
+                act(
+                  (p) =>
+                    (id = unpack(
+                      p,
+                      p.nodes.find((n) => n.id === activeId),
+                    )),
+                  true,
+                )
+              )
+                select(id)
+            },
+          ],
+        ]
+      : opened()
+        ? [
+            [
+              'FileOutput',
+              'Сделать выходом группы',
+              () => act((p) => (opened(p).result = activeId)),
+              opened().result === activeId,
+            ],
+          ]
+        : [['Workflow', 'Создать группу', packCurrent]]),
+    ...((isGroup || opened()) && current().type !== 'inlet'
+      ? [['Workflow', 'Создать группу', packCurrent]]
+      : []),
+    ...(current().type === 'inlet'
+      ? [['Unlink', 'Убрать вход группы', remove]]
+      : [
+          ['Copy', 'Дублировать', () => insert(current().type, null, current().image, true)],
+          [
+            'Unlink',
+            'Отключить входы',
+            () => act((p) => p.nodes.find((n) => n.id === activeId).inputs.fill(null)),
+          ],
+          ['Trash2', isGroup ? 'Удалить группу' : 'Удалить узел', remove],
+        ]),
   ])
 }
 function addMenu(e, pos) {
@@ -292,7 +744,12 @@ function addMenu(e, pos) {
         title +
         '</h4>' +
         Object.keys(info)
-          .filter((t) => specs[t].category === category)
+          .filter(
+            (t) =>
+              specs[t].category === category &&
+              !specs[t].legacy &&
+              (!specs[t].internal || (t === 'inlet' && opened())),
+          )
           .map((t) => {
             const [name, glyph, col, desc] = info[t]
             return (
@@ -314,27 +771,68 @@ function addMenu(e, pos) {
     .join('')
   pop(
     pos ? e : $('#add'),
-    '<label>' +
+    '<nav><button id="primitive-tab" class="selected">' +
+      icon('Layers3', 16) +
+      'Узлы</button><button id="groups-tab">' +
+      icon('Workflow', 16) +
+      'Группы</button></nav>' +
+      '<label>' +
       icon('Search') +
-      '<input placeholder="Найти узел" id="search"></label><div>' +
+      '<input placeholder="Найти узел" id="search"></label><div class="primitives">' +
       sections +
-      '</div>',
+      '</div><div class="group-cards" hidden></div>',
     'library',
   )
   const search = $('#search')
+  {
+    groupLibrary({
+      dialog,
+      notify,
+      insert: (template) => insert('group', pos, null, false, template),
+      close,
+      pack: packCurrent,
+    })
+    for (const tab of $$('.library nav button'))
+      tab.onclick = () => {
+        const groups = tab.id === 'groups-tab'
+        $('.primitives').hidden = groups
+        $('.group-cards').hidden = !groups
+        $('#primitive-tab').classList.toggle('selected', !groups)
+        $('#groups-tab').classList.toggle('selected', groups)
+        search.value = ''
+        search.placeholder = groups ? 'Найти группу' : 'Найти узел'
+        search.oninput()
+        search.focus()
+      }
+  }
   search.focus()
   search.oninput = () => {
-    for (const el of $$('.library button'))
-      el.hidden = !(el.textContent + ' ' + el.dataset.type)
+    for (const el of $$('.group-entry'))
+      el.hidden = !el.textContent.toLowerCase().includes(search.value.trim().toLowerCase())
+    for (const el of $$('.library [data-type]'))
+      el.hidden = !(
+        el.textContent +
+        ' ' +
+        el.dataset.type +
+        ' ' +
+        info[el.dataset.type][3] +
+        ' ' +
+        specs[el.dataset.type].name
+      )
         .toLowerCase()
         .includes(search.value.trim().toLowerCase())
     for (const section of $$('.library section'))
       section.hidden = !section.querySelector('button:not([hidden])')
   }
   search.onkeydown = (e) => {
-    if (e.key === 'Enter') $('.library button:not([hidden])')?.click()
+    if (e.key === 'Enter')
+      $(
+        $('.primitives').hidden
+          ? '.group-entry:not([hidden]) [data-template]'
+          : '.library [data-type]:not([hidden])',
+      )?.click()
   }
-  for (const el of $$('.library button'))
+  for (const el of $$('.library [data-type]'))
     el.onclick = () => {
       close()
       insert(el.dataset.type, pos)
@@ -360,7 +858,7 @@ function json() {
 }
 async function share() {
   const data = new TextEncoder().encode(JSON.stringify(project))
-  if (data.length > 5900 || project.nodes.some((n) => n.image))
+  if (data.length > projectLinkBytes || project.nodes.some((n) => n.image))
     return notify('Для больших графов и текстур используйте проект JSON')
   const encoded = btoa(String.fromCharCode(...data))
     .replaceAll('+', '-')
@@ -410,26 +908,51 @@ window.ondrop = (e) => {
 }
 
 function exportDialog() {
+  const layers = channelList()
+  const mask = project.nodes.find((n) => n.id === overlayId)
+  const material = view.theme === 3 ? 0 : view.theme
+  const path = sources(display())
+  const before = (path.evolution ?? path.sediment)?.inputs[0]
+  const viewTarget = { before, classic: before, eroded: path.evolution?.id, settled: path.sediment?.id }[
+    stage
+  ]
+  const sourceFor = (format) =>
+    format === 'mask'
+      ? mask?.id
+      : (layers.find((c) => c.key === format)?.target ?? viewTarget ?? display().output)
+  const legacy = (format) =>
+    stage === 'classic' && !!before && ['height', 'raw', 'normal', 'color'].includes(format)
   dialog(
     'Экспорт',
-    `<p>Источник · ${escape($('#view-node').textContent)}</p>
+    `<p id="export-source"></p>
     <label class="choice">Карта<select id="format">
       <option value="height">Высота · PNG 16 бит</option>
       <option value="raw">Высота · RAW 16 бит LE</option>
       <option value="normal">Нормали · PNG RGB</option>
       <option value="color">Цвет · PNG RGBA</option>
+      ${mask ? '<option value="mask">Текущая маска · PNG 16 бит</option>' : ''}
+      ${layers.map((c) => '<option value="' + c.key + '">' + c.name + ' · PNG 16 бит</option>').join('')}
       <option value="json">Проект · JSON</option>
     </select></label>
+    <label class="choice" id="color-choice" hidden>Материал<select id="color-theme">${themes.map((name, i) => '<option value="' + i + '" ' + (i === material ? 'selected' : '') + '>' + name + '</option>').join('')}</select></label>
     <label class="choice">Размер<select id="dimension">${[256, 512, 1024, 2048, 4096].map((n) => '<option value="' + n + '" ' + (n === size ? 'selected' : '') + '>' + n + ' × ' + n + '</option>').join('')}</select></label>
     <p id="export-status">Граф будет рассчитан в выбранном разрешении. На слабых устройствах для 4096² может не хватить памяти.</p>
     ${button('download', 'Download', 'Скачать файл', 'Скачать', 'primary')}`,
   )
   $('#format').onchange = () => {
-    const projectFile = $('#format').value === 'json'
+    const format = $('#format').value
+    const projectFile = format === 'json'
+    const src = project.nodes.find((n) => n.id === sourceFor(format))
+    $('#export-source').textContent =
+      'Источник · ' +
+      (projectFile ? project.name : legacy(format) ? info.erosion[0] : (src.label ?? info[src.type][0]))
+    $('#color-choice').hidden = format !== 'color'
     $('#dimension').disabled = projectFile
     $('#export-status').textContent = projectFile
       ? 'Параметры, связи и встроенные текстуры.'
-      : 'Карты экспортируются без освещения и теней.'
+      : ['depth', 'sediment'].includes(format)
+        ? 'Без усиления. Белый цвет соответствует 1 200 м.'
+        : 'Карты экспортируются без освещения и теней.'
   }
   $('#download').onclick = () => {
     const format = $('#format').value,
@@ -441,7 +964,11 @@ function exportDialog() {
     }
     const task = worker()
     modal.onclose = () => task.terminate()
-    $('#download').disabled = $('#dimension').disabled = $('#format').disabled = true
+    $('#download').disabled =
+      $('#dimension').disabled =
+      $('#format').disabled =
+      $('#color-theme').disabled =
+        true
     $('#export-status').textContent = 'Расчёт карты ' + n + ' × ' + n + '… Закройте окно для отмены.'
     function fail(msg) {
       modal.close()
@@ -457,15 +984,37 @@ function exportDialog() {
       modal.close()
     }
     task.onerror = (e) => fail(e.message)
-    task.postMessage({ project, size: n, format, theme: view.theme, scale: view.scale })
+    const field = layers.find((c) => c.key === format)
+    task.postMessage({
+      project,
+      size: n,
+      format,
+      theme: +$('#color-theme').value,
+      scale: view.scale,
+      field: field?.key,
+      target: sourceFor(format),
+      legacy: legacy(format),
+    })
   }
+  if (mask) $('#format').value = 'mask'
+  else if (layers.some((c) => c.key === stage)) $('#format').value = stage
+  $('#format').onchange()
 }
 
 function help() {
   dialog(
     'Работа в Strata',
     `<div class="guide">
-    <h3>Просмотр</h3><p>Тяните мышью, чтобы вращать рельеф. Правая кнопка перемещает камеру, колесо меняет масштаб. F сбрасывает ракурс. В режиме 2D видна карта высот.</p>
+    <h3>Камера</h3><p>Левая кнопка вращает, правая перемещает. Колесо приближает к курсору. Двойной щелчок фокусирует на точке. WASD — движение, Q и E — вниз и вверх, Shift ускоряет. F сбрасывает ракурс.</p>
+    <h3>Сравнение</h3><p>Внизу можно сравнить исходную поверхность, две версии эрозии, осаждение и итог графа. Для экспорта высоты выбирайте нужный этап. «Эрозия 1» использует стандартные параметры на том же входе.</p>
+    <h3>Берег</h3><p>Два провода между «Утёсом» и «Островами» передают рельеф и маску материка. Меню «Слои» показывает маску на рельефе. В «Скалах и пляже» сдвигайте границу пляжа, чтобы менять протяжённость базальтовых скал. Кнопка «Дно» убирает воду. Отметки прибоя и океана по умолчанию равны 160 м и регулируются независимо.</p>
+    <h3>Именованные порты</h3><p>Нажмите плюс возле «Входы» или «Выходы» на панели группы. Для входа появится узел внутри, подключите его к нужному эффекту. Для выхода выберите внутренний узел или порт вложенной группы. Нажмите имя для правки, глаз — для временного просмотра и экспорта.</p>
+    <h3>Группы</h3><p>Дважды щёлкните группу, чтобы увидеть её схему. Значок цепочки рядом с настройкой открывает исходный узел. Внутри группы можно выбрать параметр, назвать его и нажать «Вынести». Глаз временно показывает отдельный шаг. «Весь граф» возвращает итоговую сцену.</p>
+    <p>Tab → Группы → Создать группу из узлов. Выберите основной выход. Связи с остальным графом станут портами. Меняйте их имена в инспекторе группы. Внутри тоже можно создавать и вставлять группы. Кнопка «Сохранить» в группе добавляет независимую копию в библиотеку этого браузера.</p>
+    <h3>Вода</h3><p>«Озёра» и «Реки» работают отдельно. Подключите реки после озёр, чтобы сток учитывал их заполнение. В старом узле «Реки и озёра» можно разделить их одной кнопкой.</p>
+    <h3>Осаждение</h3><p>Увеличьте объём наносов, чтобы засыпать промоины. Дальность переноса определяет ширину заполненных долин. При большем угле материал задерживается и на крутых склонах. Ставьте узлы воды после обработки грунта.</p>
+    <h3>Слои</h3><p>Меню «Слои» показывает выделение в 3D или карту в 2D. При просмотре глубина с океаном усилена в 10 раз, без него в 100 раз, толщина отложений в 12 раз. При экспорте глубины и толщины белый соответствует 1 200 м.</p>
+    <h3>Маски</h3><p>«Область действия» ограничивает правку. «Дождь» задаёт, где выпадают осадки. Вода может стечь за пределы этой области. Подключайте маски к бирюзовому и синему входам соответственно.</p>
     <h3>Узлы</h3><p>Выберите узел и меняйте его параметры справа. Tab открывает библиотеку. Новый фильтр вставляется после выбранного узла. Дважды щёлкните на поле, чтобы добавить ветку.</p>
     <p>Тяните от выхода справа ко входу слева. Правая кнопка на входе разрывает связь. Значок глаза задаёт источник предпросмотра и экспорта. Delete удаляет узел, Ctrl + Z отменяет правку.</p>
     <h3>Файлы</h3><p>Перетащите PNG, JPG, WebP или RAW 16 бит LE в окно. Изображение растянется до квадрата, яркость задаст высоту. Изменения хранятся в этом браузере. Скачайте проект JSON для переноса.</p>
@@ -539,6 +1088,14 @@ $('#grid').onclick = () => {
   $('#grid').classList.toggle('off', !grid)
 }
 $('#recenter').onclick = view.reset
+$('#camera').onclick = (e) =>
+  menu(e.currentTarget, [
+    ['Box', 'Ортографическая', () => view.setPerspective(false), !view.perspective],
+    ['Camera', 'Перспективная', () => view.setPerspective(true), view.perspective],
+    ['Map', 'Вид сверху', view.top],
+    ['Focus', 'Исходный ракурс · F', view.reset],
+    ['CircleHelp', 'Управление камерой', help],
+  ])
 function full() {
   const large = document.body.classList.toggle('large')
   $('#enlarge').innerHTML = icon(large ? 'Minimize' : 'Maximize')
@@ -549,7 +1106,7 @@ function mode(flat) {
   view.setFlat(flat)
   $('#two').classList.toggle('on', flat)
   $('#three').classList.toggle('on', !flat)
-  for (const id of ['sun', 'grid', 'material']) $('#' + id).hidden = flat
+  for (const id of ['sun', 'grid', 'material', 'camera']) $('#' + id).hidden = flat
 }
 $('#two').onclick = () => mode(true)
 $('#three').onclick = () => mode(false)
@@ -612,6 +1169,7 @@ window.addEventListener('keydown', (e) => {
   if (modal.open) return
   if (e.key === 'Escape') {
     if (!popup.hidden) close()
+    else if (!$('#leave-mask').hidden) setStage('result')
     else if (document.body.classList.contains('large')) full()
     graph.cancel()
     return
@@ -649,10 +1207,23 @@ async function init() {
   $('#three').disabled = !view.available
   mode(!view.available)
   try {
-    const incoming = fromHash() || (await saved())
+    const choice = new URLSearchParams(location.search).get('preset')
+    const incoming = fromHash() || (choice !== null && presets[+choice] ? preset(+choice) : await saved())
     if (incoming) {
-      validate(incoming)
-      project = incoming
+      project = withOptionalInputs(incoming)
+      activeId = firstNode(project)
+      const requested = new URLSearchParams(location.search).get('group')
+      if (
+        choice !== null &&
+        !location.hash &&
+        project.nodes.some((n) => n.type === 'group' && n.id === requested)
+      ) {
+        openGroupId = requested
+        activeId = opened().members.includes(opened().bindings[0]?.id)
+          ? opened().bindings[0].id
+          : opened().result
+      }
+      if (choice === '7' && !location.hash) stage = 'settled'
     }
   } catch (e) {
     notify('Не удалось восстановить проект. ' + e.message)

@@ -1,3 +1,14 @@
+import { evolve } from './evolution.js'
+import { hydrology, rivers, lakes } from './hydrology.js'
+import { ocean } from './ocean.js'
+import { cliffs, stacks } from './coast.js'
+import { gradient, voronoi } from './patterns.js'
+import { curve } from './curve.js'
+import { landformSpecs, landform } from './landforms.js'
+import { sediment, sedimentDefaults } from './sediment.js'
+import { terrainMask, paintMask } from './masks.js'
+import { massif } from './massif.js'
+
 // All nodes read immutable inputs and return square, row-major height fields in [0, 1].
 const slider = (label, min, max, step, value, unit) => ({
   label,
@@ -11,8 +22,159 @@ const choice = (label, options, value = 0) => ({ ...slider(label, 0, options.len
 const fraction = (label, value) => slider(label, 0, 1, 0.01, value)
 const offset = slider('Seed offset', 0, 9999, 1, 0)
 const heightInput = ['Height']
+export const channelKeys = ['rivers', 'lakes', 'depth', 'flow', 'wear', 'deposits', 'sediment', 'ocean']
+const invert = choice('Invert', ['Off', 'On'])
 
 export const specs = {
+  ...landformSpecs,
+  group: {
+    name: 'Group',
+    category: 'Utilities',
+    internal: true,
+    inputs: ['Height'],
+    params: {},
+    description:
+      'Nested subgraph. Named inlet nodes follow members order. Extra outputs use groupId:memberId.',
+  },
+  inlet: {
+    name: 'Group input',
+    category: 'Utilities',
+    internal: true,
+    inputs: [],
+    params: {},
+    description: 'Read the external input of the containing group.',
+  },
+  gradient: {
+    name: 'Gradient',
+    category: 'Generators',
+    inputs: [],
+    description: 'Linear field with an origin in metres and a rotation around the tile centre.',
+    params: {
+      angle: slider('Angle', -180, 180, 1, 0, '°'),
+      position: slider('Offset', -3000, 3000, 1, 0, 'm'),
+      span: slider('Span', 1, 8000, 1, 4000, 'm'),
+    },
+  },
+  voronoi: {
+    name: 'Voronoi',
+    category: 'Generators',
+    inputs: [],
+    description: 'Cell centres, borders or a constant random value per cell.',
+    params: {
+      mode: choice('Mode', ['F1', 'F2-F1', 'Cells']),
+      scale: slider('Scale', 1, 64, 0.1, 8),
+      jitter: fraction('Jitter', 1),
+      offset,
+    },
+  },
+  ramp: {
+    name: 'Ramp',
+    category: 'Modifiers',
+    inputs: heightInput,
+    description: 'Map two input stops to a new output range. Reverse either pair to invert.',
+    params: {
+      low: slider('Low stop', 0, 1, 0.001, 0.25),
+      high: slider('High stop', 0, 1, 0.001, 0.75),
+      start: slider('Start', 0, 1, 0.001, 0),
+      end: slider('End', 0, 1, 0.001, 1),
+      smooth: fraction('Smoothness', 0.5),
+    },
+  },
+  frame: {
+    name: 'Border mask',
+    category: 'Masks',
+    inputs: [],
+    description: 'Fade to zero near all four edges.',
+    params: {
+      margin: slider('Inset', 0, 1000, 1, 100, 'm'),
+      feather: slider('Feather', 1, 600, 1, 150, 'm'),
+    },
+  },
+  cliffs: {
+    legacy: true,
+    name: 'Chalk cliffs',
+    category: 'Generators',
+    inputs: [],
+    description:
+      'Rolling downs above a jointed chalk escarpment, a shingle beach and a submarine shelf. Reference shoreline at 160 m.',
+    params: {
+      height: slider('Cliff height', 40, 410, 1, 206, 'm'),
+      position: slider('Coast offset', -1250, 1250, 5, -205, 'm'),
+      bays: slider('Headlands', 0, 2, 0.01, 1),
+      width: slider('Cliff run', 10, 270, 1, 46, 'm'),
+      beach: slider('Beach width', 0, 210, 1, 83, 'm'),
+      rolling: fraction('Undulation', 0.72),
+      roughness: fraction('Weathering', 0.85),
+      angle: slider('Coast rotation', -180, 180, 1, 18, '°'),
+      offset,
+    },
+  },
+  stacks: {
+    legacy: true,
+    name: 'Offshore islands',
+    category: 'Modifiers',
+    inputs: ['Height', 'Mask'],
+    description:
+      'Raise isolated, broken rock stacks on the shelf below the 160 m datum. Count is limited by the free space.',
+    params: {
+      count: slider('Island count', 0, 18, 1, 6),
+      radius: slider('Island radius', 42, 320, 1, 197, 'm'),
+      height: slider('Height above sea', 10, 320, 1, 143, 'm'),
+      reefs: fraction('Fringing reefs', 0.82),
+      offset,
+    },
+  },
+  ocean: {
+    name: 'Ocean',
+    category: 'Water',
+    inputs: ['Height', 'Mask'],
+    outputs: ['ocean', 'depth'],
+    description:
+      'Flood terrain connected to the open edges below sea level, preserving isolated inland hollows.',
+    params: { level: slider('Sea level', 0, 1200, 1, 160, 'm') },
+  },
+  rivers: {
+    name: 'Rivers',
+    category: 'Water',
+    inputs: ['Height', 'Rain', 'Mask'],
+    outputs: ['rivers', 'depth', 'flow'],
+    description:
+      'Route runoff and carve channels. Connect lakes or the ocean upstream to preserve still water.',
+    params: {
+      rainfall: slider('Runoff', 0, 2, 0.01, 1),
+      threshold: slider('Catchment area', 0.01, 5, 0.01, 0.45, '%'),
+      width: slider('River width', 0.1, 4, 0.01, 1),
+      depth: slider('Incision', 0, 2, 0.01, 1),
+    },
+  },
+  lakes: {
+    name: 'Lakes',
+    category: 'Water',
+    inputs: ['Height', 'Rain', 'Mask'],
+    outputs: ['lakes', 'depth'],
+    description: 'Fill inland basins to a fraction of their spill elevation without carving rivers.',
+    params: {
+      rainfall: slider('Runoff', 0, 2, 0.01, 1),
+      lakeLevel: fraction('Lake fill', 1),
+      lakeMin: slider('Minimum basin depth', 0, 60, 0.5, 4, 'm'),
+    },
+  },
+  massif: {
+    name: 'Alpine valley',
+    category: 'Generators',
+    inputs: [],
+    description: 'Folded rock strata on the flanks of a winding central valley.',
+    params: {
+      scale: slider('Scale', 0.4, 2, 0.01, 1),
+      height: fraction('Height', 0.88),
+      valley: slider('Valley width', 0.25, 2, 0.01, 0.85),
+      faults: slider('Faults', 0, 2, 0.01, 1.15),
+      strata: slider('Bedding', 0, 2, 0.01, 0.8),
+      roughness: fraction('Roughness', 0.69),
+      angle: slider('Rotation', -180, 180, 1, -17, '°'),
+      offset,
+    },
+  },
   mountain: {
     name: 'Mountain',
     category: 'Generators',
@@ -83,8 +245,17 @@ export const specs = {
     inputs: ['A', 'B', 'Mask'],
     description: 'Blend two fields. Connect an optional mask to limit the effect.',
     params: {
-      mode: choice('Mode', ['Mix', 'Add', 'Subtract', 'Multiply', 'Maximum', 'Minimum', 'Difference']),
-      opacity: fraction('Opacity', 0.5),
+      mode: choice('Mode', [
+        'Mix',
+        'Add',
+        'Subtract',
+        'Multiply',
+        'Maximum',
+        'Minimum',
+        'Difference',
+        'SignedAdd',
+      ]),
+      opacity: slider('Opacity', 0, 1, 0.001, 0.5),
     },
   },
   terrace: {
@@ -116,6 +287,99 @@ export const specs = {
     inputs: heightInput,
     description: 'Smooth the surface using two separable box filters.',
     params: { radius: slider('Radius', 0, 10, 0.1, 1, '%'), strength: fraction('Strength', 1) },
+  },
+  evolution: {
+    name: 'Fluvial erosion',
+    category: 'Erosion',
+    inputs: ['Height', 'Rain', 'Mask'],
+    outputs: ['wear', 'deposits', 'flow'],
+    description:
+      'Evolve river valleys and hillslopes. Rain controls water supply. Mask limits terrain changes.',
+    params: {
+      duration: slider('Duration', 0, 100, 1, 55),
+      downcutting: fraction('Downcutting', 0.64),
+      scale: slider('Feature scale', 0.25, 3, 0.05, 1),
+      rainfall: fraction('Rainfall', 0.65),
+      suspended: fraction('Suspended load', 0.45),
+      bedload: fraction('Bed load', 0.52),
+      talus: fraction('Talus', 0.55),
+      direction: slider('Rain direction', -180, 180, 1, -45, '°'),
+      shadow: fraction('Rain shadow', 0.12),
+    },
+  },
+  sediment: {
+    name: 'Valley deposition',
+    category: 'Erosion',
+    inputs: ['Height', 'Mask'],
+    outputs: ['sediment'],
+    description:
+      'Accumulate an external sediment blanket in local depressions, preserving exposed rock. The sediment output is the added thickness divided by 1200 m.',
+    params: {
+      supply: fraction('Sediment supply', sedimentDefaults.supply),
+      depth: slider('Maximum thickness', 0, 250, 1, sedimentDefaults.depth, 'm'),
+      reach: slider('Transport distance', 40, 800, 1, sedimentDefaults.reach, 'm'),
+      angle: slider('Retention slope', 1, 40, 1, sedimentDefaults.angle, '°'),
+      roughness: fraction('Surface roughness', sedimentDefaults.roughness),
+    },
+  },
+  hydro: {
+    name: 'Rivers and lakes (legacy)',
+    category: 'Water',
+    legacy: true,
+    inputs: ['Height', 'Rain', 'Mask'],
+    outputs: ['rivers', 'lakes', 'depth', 'flow'],
+    description: 'Route runoff, carve channels and fill lake basins. Depth is a fraction of 1200 m.',
+    params: {
+      rainfall: slider('Runoff', 0, 2, 0.01, 1),
+      threshold: slider('Catchment area', 0.01, 5, 0.01, 0.45, '%'),
+      width: slider('River width', 0.1, 4, 0.01, 1),
+      depth: slider('Incision', 0, 2, 0.01, 1),
+      lakeLevel: fraction('Lake fill', 1),
+      lakeMin: slider('Minimum basin depth', 0, 60, 0.5, 4, 'm'),
+    },
+  },
+  smart: {
+    name: 'Landform mask',
+    category: 'Masks',
+    inputs: ['Height'],
+    description: 'Select ridges, valleys, slopes, flats, facing direction or an elevation band.',
+    params: {
+      mode: choice('Landform', ['Ridges', 'Valleys', 'Steep', 'Flat', 'Aspect', 'Altitude']),
+      reach: slider('Sampling radius', 4, 400, 1, 80, 'm'),
+      direction: slider('Aspect', -180, 180, 1, 0, '°'),
+      cutoff: fraction('Selectivity', 0.38),
+      low: fraction('Lowest elevation', 0),
+      high: fraction('Highest elevation', 1),
+      feather: fraction('Softness', 0.15),
+      invert,
+    },
+  },
+  paint: {
+    name: 'Paint mask',
+    category: 'Masks',
+    inputs: ['Base'],
+    description: 'Add or erase soft brush strokes on an optional base mask.',
+    params: { opacity: fraction('Opacity', 1), invert },
+  },
+  channel: {
+    name: 'Simulation mask',
+    category: 'Masks',
+    inputs: ['Simulation'],
+    description: 'Extract a secondary output of the connected simulation.',
+    params: {
+      channel: choice('Channel', [
+        'Rivers',
+        'Lakes',
+        'Depth',
+        'Flow',
+        'Wear',
+        'Deposits',
+        'Sediment',
+        'Ocean',
+      ]),
+      gain: slider('Gain', 0.1, 50, 0.1, 1),
+      invert,
+    },
   },
   erosion: {
     name: 'Hydraulic Erosion',
@@ -168,9 +432,9 @@ export const specs = {
     inputs: heightInput,
     description: 'Select an elevation range to isolate summits or valleys.',
     params: {
-      low: fraction('Low', 0.55),
-      high: fraction('High', 1),
-      falloff: fraction('Falloff', 0.08),
+      low: slider('Low', 0, 1, 0.001, 0.55),
+      high: slider('High', 0, 1, 0.001, 1),
+      falloff: slider('Falloff', 0, 1, 0.001, 0.08),
     },
   },
   import: {
@@ -187,6 +451,11 @@ export const specs = {
     params: {},
     description: 'Pass the final height field through for rendering and export.',
   },
+}
+
+for (const spec of Object.values(specs)) {
+  if (['Modifiers', 'Erosion'].includes(spec.category) && spec.inputs.length === 1)
+    spec.inputs = ['Height', 'Mask']
 }
 
 const clamp = (x) => Math.max(0, Math.min(1, x))
@@ -602,6 +871,9 @@ function combine(out, a, b, mask, p) {
       case 6:
         value = Math.abs(x - y)
         break
+      case 7:
+        value = x + (y - 0.5)
+        break
     }
     out[i] = clamp(mix(x, value, p.opacity * (mask ? mask[i] : 1)))
   }
@@ -609,6 +881,33 @@ function combine(out, a, b, mask, p) {
 }
 
 export function compute(type, params = {}, inputs = [], size = 512, seed = 42) {
+  return computeFields(type, params, inputs, size, seed).bed
+}
+
+export function regionIndex(type) {
+  const { inputs } = specs[type]
+  return inputs.at(-1) === 'Mask' && type !== 'combine' ? inputs.length - 1 : -1
+}
+
+// Rainfall changes the simulation itself. A region only composites its result.
+export function blendRegion(fields, a, region, previousWater = null) {
+  if (!region || !a) return fields
+  const out = {}
+  for (const [name, field] of Object.entries(fields)) {
+    const from = name === 'bed' ? a : previousWater?.[name]
+    if (field === from) {
+      out[name] = field
+      continue
+    }
+    const weighted = new Float32Array(field.length)
+    if (from) for (let i = 0; i < field.length; i++) weighted[i] = mix(from[i], field[i], region[i])
+    else for (let i = 0; i < field.length; i++) weighted[i] = field[i] * region[i]
+    out[name] = weighted
+  }
+  return out
+}
+
+export function computeFields(type, params, inputs, size, seed, source = null, strokes = []) {
   if (!Object.hasOwn(specs, type)) throw new Error('Unknown node: ' + type)
   if (!Number.isInteger(size) || size < 2) throw new RangeError('Expected an integer size of at least 2')
   const p = {}
@@ -622,13 +921,54 @@ export function compute(type, params = {}, inputs = [], size = 512, seed = 42) {
   for (const field of [a, b, mask]) {
     if (field && field.length !== n * n) throw new RangeError('Input size mismatch')
   }
-  if (specs[type].inputs.length && !a) return new Float32Array(n * n)
+  const spec = specs[type]
+  if (type === 'paint') return { bed: paintMask(strokes, n, p, a) }
+  if (spec.inputs.length && !a) return { bed: new Float32Array(n * n) }
+  if (type === 'smart') return { bed: terrainMask(a, n, p) }
+  if (type === 'channel') {
+    const data = source?.[channelKeys[p.channel]]
+    const bed = new Float32Array(n * n)
+    if (data)
+      for (let i = 0; i < bed.length; i++) {
+        const v = clamp(data[i] * p.gain)
+        bed[i] = p.invert ? 1 - v : v
+      }
+    return { bed }
+  }
+  if (['output', 'group', 'inlet'].includes(type) && source) return source
+  let fields
+  if (type === 'evolution') fields = evolve(a, n, p, seed, b)
+  else if (type === 'hydro') fields = hydrology(a, n, p, seed, b)
+  else if (type === 'rivers') fields = rivers(a, n, p, seed, b, source?.depth ? source : null)
+  else if (type === 'lakes') fields = lakes(a, n, p, seed, b, source?.depth ? source : null)
+  else if (type === 'ocean') fields = ocean(a, n, p, seed, source?.depth ? source : null)
+  else if (type === 'sediment') fields = sediment(a, n, p, seed)
+  else fields = { bed: scalar(type, n, p, seed, a, b, mask) }
+  return blendRegion(fields, a, inputs?.[regionIndex(type)], fields.depth && source?.depth ? source : null)
+}
+
+function scalar(type, n, p, seed, a, b, mask) {
   if (type === 'output' || type === 'import') return a?.slice() ?? new Float32Array(n * n)
   if (type === 'erosion') return erode(a, n, p, seed)
   if (type === 'thermal') return thermal(a, n, p)
   if (type === 'flow') return flow(a, n, p)
 
   const out = new Float32Array(n * n)
+  if (type === 'gradient') return gradient(out, n, p)
+  if (Object.hasOwn(landformSpecs, type)) return landform(type, out, a, n, p, seed)
+  if (type === 'voronoi') return voronoi(out, n, p, seed)
+  if (type === 'ramp') return curve(out, a, n, p)
+  if (type === 'frame') {
+    const scale = 4000 / (n - 1)
+    for (let y = 0, i = 0; y < n; y++)
+      for (let x = 0; x < n; x++, i++)
+        out[i] = smooth(p.margin, p.margin + p.feather, Math.min(x, y, n - 1 - x, n - 1 - y) * scale)
+    return out
+  }
+  if (type === 'cliffs') return cliffs(out, n, p, gradientNoise(seed + p.offset), fractal)
+  if (type === 'stacks')
+    return stacks(out, a, n, p, gradientNoise(seed + p.offset), randomStream(seed + p.offset))
+  if (type === 'massif') return massif(out, n, p, gradientNoise(seed + p.offset), fractal)
   if (type === 'combine') return combine(out, a, b, mask, p)
   if (type === 'blur') return blur(out, a, n, p)
   if (type === 'mountain') {

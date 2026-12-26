@@ -1,5 +1,5 @@
 import * as T from 'three'
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { navigation } from './navigation.js'
 import relief from './relief.frag?raw'
 import { albedo } from './surface.js'
 
@@ -18,6 +18,12 @@ const vertexShader = `
 
 const edges = `
   varying vec3 world;
+  varying vec2 vUv;
+  uniform float showOverlay;
+  uniform float terrainTheme;
+  uniform float scale;
+  uniform sampler2D waterMap;
+  uniform sampler2D heights;
   uniform vec3 sun;
   void main() {
     float x=world.x+world.z;
@@ -26,7 +32,30 @@ const edges = `
     float strata= .85+.042*sin(y)+.079*sin(.43*y)+.058*cos(.14*y);
     float lit=abs(world.x)>.49999?sign(world.x)*sun.x:sign(world.z)*sun.z;
     vec3 rock=mix(vec3(.129,.123,.119),vec3(.39,.335,.268),smoothstep(-.037,.065,world.y));
-    gl_FragColor=vec4(rock*strata*(.84+.4*lit),1.);
+    if(terrainTheme>4.5){
+      float metres=world.y*1200./scale;
+      float band=metres + 29.*vUv.x - 18.*vUv.y
+        + 7.*sin(12.*vUv.x+5.*vUv.y) + 4.*sin(7.*vUv.y-9.*vUv.x);
+      float fade=smoothstep(-.036,.055,world.y);
+      if(terrainTheme==6.){
+        float phase=fract(.0085*band+.12*sin(band*.016));
+        float marker=1.-smoothstep(.055,.105,abs(phase-.26));
+        rock=mix(vec3(.18,.105,.08),vec3(.485,.247,.145),fade)
+          +marker*vec3(.075,.119,.091)*fade;
+      }else{
+        rock=mix(vec3(.08,.091,.119),vec3(.255,.27,.31),fade);
+      }
+      strata+=.028*sin(band*.32)+.018*sin(band*.67);
+    }
+    vec3 fill=rock*strata*(.84+.4*lit);
+    vec4 water=texture2D(waterMap,vUv);
+    if(showOverlay<.5 && water.a>.05){
+      float surface=texture2D(heights,vUv).r*scale;
+      float depth=(surface-world.y)/scale;
+      vec3 sea=mix(vec3(.09,.40,.48),vec3(.02,.11,.21),smoothstep(.0,.062,depth));
+      fill=mix(fill,sea,water.a*(1.-smoothstep(water.b*.10-.001,water.b*.10+.001,depth)));
+    }
+    gl_FragColor=vec4(fill,1.);
   }`
 
 function wallGeometry(res) {
@@ -82,18 +111,14 @@ function backdrop() {
 export function preview(canvas, axes) {
   const context = canvas.getContext('webgl2', { alpha: true, antialias: true, preserveDrawingBuffer: true })
   const scene = new T.Scene()
-  const camera = new T.OrthographicCamera(-1, 1, 1, -1, 0.01, 35)
   const renderer = context && new T.WebGLRenderer({ canvas, context, alpha: true, antialias: true })
-  const controls = new OrbitControls(camera, canvas)
-  controls.minPolarAngle = 0.001
-  controls.maxPolarAngle = Math.PI * 0.482
-  controls.minZoom = 0.42
-  controls.maxZoom = 14
-  controls.zoomSpeed = 1.15
-  controls.screenSpacePanning = true
   const uniforms = {
     heights: { value: null },
     colors: { value: null },
+    waterMap: { value: null },
+    showOverlay: { value: 0 },
+    terrainTheme: { value: 0 },
+    seaLevel: { value: 160 },
     stepSize: { value: 1 / 512 },
     scale: { value: 0.34 },
     sun: { value: new T.Vector3(-0.84, 0.62, 0.22).normalize() },
@@ -109,6 +134,7 @@ export function preview(canvas, axes) {
   const floor = backdrop()
   scene.add(mesh, walls, floor)
   let map,
+    seaLevel = 160,
     size = 0,
     theme = 0,
     flat = false,
@@ -122,9 +148,24 @@ export function preview(canvas, axes) {
   plane.id = 'flat'
   canvas.after(plane)
   const ctx = plane.getContext('2d')
+  const nav = navigation(
+    canvas,
+    {
+      get data() {
+        return uniforms.heights.value?.image.data
+      },
+      get scale() {
+        return uniforms.scale.value
+      },
+      get size() {
+        return size
+      },
+    },
+    request,
+  )
   function drawAxes() {
     const c = axes.getContext('2d')
-    const project = (p) => p.applyQuaternion(camera.quaternion.clone().invert())
+    const project = (p) => p.applyQuaternion(nav.camera.quaternion.clone().invert())
     const dirs = [
       ['X', '#ff7569', project(new T.Vector3(1, 0, 0))],
       ['Y', '#86d997', project(new T.Vector3(0, 1, 0))],
@@ -162,7 +203,7 @@ export function preview(canvas, axes) {
       ctx.clearRect(0, 0, w, h)
       ctx.drawImage(flatImage, (w - s) / 2 + tx, (h - s) / 2 + ty, s, s)
     } else {
-      renderer.render(scene, camera)
+      renderer.render(scene, nav.camera)
       drawAxes()
     }
   }
@@ -176,10 +217,7 @@ export function preview(canvas, axes) {
     const w = canvas.parentElement.clientWidth,
       h = canvas.parentElement.clientHeight
     if (!w || !h) return
-    const ratio = w / h,
-      f = Math.max(0.682, 1.57 / ratio) / 2
-    Object.assign(camera, { top: f, bottom: -f, right: f * ratio, left: -f * ratio })
-    camera.updateProjectionMatrix()
+    nav.resize(w / h)
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     renderer?.setPixelRatio(dpr)
     renderer?.setSize(w, h, false)
@@ -188,11 +226,7 @@ export function preview(canvas, axes) {
     request()
   }
   function reset() {
-    controls.target.set(0, 0.012, 0)
-    camera.position.set(0.75, 0.49, 1.15).add(controls.target)
-    camera.zoom = 1
-    camera.updateProjectionMatrix()
-    controls.update()
+    nav.reset()
     zoom = 1
     tx = ty = 0
     request()
@@ -202,10 +236,9 @@ export function preview(canvas, axes) {
     canvas.hidden = flat
     plane.hidden = !flat
     axes.hidden = flat
-    controls.enabled = !flat
+    nav.enabled = !flat
     request()
   }
-  controls.addEventListener('change', request)
   new ResizeObserver(resize).observe(canvas.parentElement)
   plane.addEventListener(
     'wheel',
@@ -232,7 +265,7 @@ export function preview(canvas, axes) {
     ty += (e.movementY * plane.height) / plane.clientHeight
     request()
   }
-  canvas.ondblclick = plane.ondblclick = reset
+  plane.ondblclick = reset
   function texture(name, data, format, kind) {
     const t = new T.DataTexture(data, size, size, format, kind)
     if (kind !== T.FloatType || context?.getExtension('OES_texture_float_linear'))
@@ -243,11 +276,19 @@ export function preview(canvas, axes) {
   }
   function paint() {
     if (!map) return
-    texture('colors', albedo(map, size, theme, uniforms.scale.value), T.RGBAFormat, T.UnsignedByteType)
+    uniforms.terrainTheme.value = theme
+    texture(
+      'colors',
+      albedo(map, size, theme, uniforms.scale.value, seaLevel),
+      T.RGBAFormat,
+      T.UnsignedByteType,
+    )
     request()
   }
-  function setMap(next, n) {
+  function setMap(next, n, water = null, overlay = null, level = 160) {
     map = next
+    seaLevel = level
+    uniforms.seaLevel.value = level
     if (size !== n) {
       size = n
       const seg = Math.min(n - 1, 767)
@@ -257,13 +298,30 @@ export function preview(canvas, axes) {
       walls.geometry = wallGeometry(seg)
       uniforms.stepSize.value = 1 / n
     }
-    texture('heights', map, T.RedFormat, T.FloatType)
+    // Displace to the free surface for shading and picking, retaining the
+    // original bed for albedo and pixel-accurate grayscale inspection.
+    const surface = water ? new Float32Array(map.length) : map
+    const fields = new Uint8ClampedArray(map.length * 4)
+    if (water) {
+      for (let i = 0; i < map.length; i++) {
+        surface[i] = map[i] + water.depth[i]
+        fields[4 * i] = (water.rivers?.[i] ?? 0) * 255
+        fields[4 * i + 1] = (water.lakes?.[i] ?? 0) * 255
+        fields[4 * i + 2] = water.depth[i] * (water.ocean?.[i] ? 10 : 150) * 255
+        fields[4 * i + 3] = (water.ocean?.[i] ?? 0) * 255
+      }
+    }
+    if (overlay) for (let i = 0; i < map.length; i++) fields[4 * i + 3] = overlay[i] * 255
+    uniforms.showOverlay.value = overlay ? 1 : 0
+    texture('waterMap', new Uint8Array(fields.buffer), T.RGBAFormat, T.UnsignedByteType)
+    texture('heights', surface, T.RedFormat, T.FloatType)
     flatImage = document.createElement('canvas')
     flatImage.width = flatImage.height = size
     const c = flatImage.getContext('2d')
     const img = c.createImageData(n, n)
+    const raw = overlay ?? map
     for (let i = 0; i < map.length; i++) {
-      img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = 255 * map[i]
+      img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = 255 * raw[i]
       img.data[i * 4 + 3] = 255
     }
     c.putImageData(img, 0, 0)
@@ -276,6 +334,11 @@ export function preview(canvas, axes) {
     setMap,
     setFlat,
     reset,
+    top: nav.top,
+    setPerspective: nav.setPerspective,
+    get perspective() {
+      return nav.perspective
+    },
     get available() {
       return !!renderer
     },

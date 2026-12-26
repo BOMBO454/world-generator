@@ -1,0 +1,256 @@
+#compare,
+#leave-mask {
+  position: absolute;
+  bottom: 15px;
+  left: 16px;
+  box-shadow: 0 2px 6px #0002;
+}
+#compare button {
+  font-size: 11.5px;
+  padding: 0 12px;
+}
+#compare button.on {
+  background: #ff985126;
+  color: #ffab70;
+}
+#leave-mask,
+#layers {
+  padding: 0 10px;
+  gap: 7px;
+  font-size: 12px;
+}
+#layers.active-layer,
+#leave-mask {
+  color: #ffac73;
+}
+#layers.active-layer {
+  border-color: #ff955766;
+}
+#layers span,
+#hist strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#layers span {
+  max-width: 154px;
+}
+.port.pin-Mask {
+  border-radius: 3px;
+}
+.port.pin-Rain {
+  border-radius: 10px 10px 10px 2px;
+}
+.port.pin-Mask,
+.port.pin-Rain {
+  width: 12px;
+  height: 12px;
+}
+.port.pin-Mask[style*='--pin:#66c8d6'],
+.port.pin-Rain[style*='--pin:#58c0f5'] {
+  outline: 1px solid #1114;
+}
+#popup.library {
+  width: min(496px, 96vw);
+}
+#inspector .identity:has(+ .mask-tools) {
+  border: 0;
+  padding-bottom: 13px;
+}
+.mask-tools,
+.brush-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mask-tools {
+  padding: 0 20px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.mask-tools button,
+.brush-mode button {
+  flex: auto;
+  font-weight: 510;
+  height: 31px;
+  font-size: 12px;
+  gap: 6px;
+  padding: 0 7px;
+}
+.mask-tools button[data-slot] svg:first-child {
+  color: #6ecfd8;
+}
+.mask-tools button[data-slot='1']:nth-child(2) svg:first-child {
+  color: #6ebeff;
+}
+.mask-tools .linked {
+  color: #94dbdb;
+  background: #65d0d815;
+  border-color: #65d0d849;
+}
+.mask-tools #return {
+  color: #ffaf7a;
+}
+#rows details {
+  margin: 0 -20px;
+  border-top: 1px solid var(--line);
+  padding: 0 20px;
+}
+#rows summary {
+  cursor: pointer;
+  padding: 13px 0;
+  font-weight: 560;
+  font-size: 12.5px;
+}
+#rows summary::marker {
+  font-size: 11px;
+  color: #a6a7af;
+}
+#rows details[open] {
+  padding-bottom: 12px;
+}
+.params:has(details) {
+  padding-bottom: 0;
+}
+#rows select {
+  max-width: 65%;
+}
+.brush-dialog {
+  width: min(94vw, 900px, calc(100dvh + 162px));
+  max-height: 96dvh;
+}
+.brush-body {
+  display: grid;
+  grid-template-columns: 1fr 211px;
+  gap: 20px;
+  align-items: start;
+}
+#paint-area {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#paint-map {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: none;
+  touch-action: none;
+}
+#paint-area i {
+  position: absolute;
+  border: 1px solid white;
+  box-shadow: 0 0 2px black;
+  border-radius: 100%;
+  aspect-ratio: 1;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  display: none;
+}
+#paint-area:hover i {
+  display: block;
+}
+.brush-body label {
+  display: block;
+  font-size: 12px;
+  color: #ddd;
+  margin: 19px 0 0;
+}
+.brush-body label output {
+  float: right;
+  color: #c3c4cc;
+  font-variant-numeric: tabular-nums;
+}
+.brush-body input[type='range'] {
+  margin-top: 5px;
+}
+.brush-mode .chosen {
+  color: var(--accent);
+  border-color: #ff955780;
+}
+.brush-mode button {
+  flex: 1;
+}
+#clear-brush {
+  flex: 2;
+}
+.brush-body #apply-brush {
+  margin-top: 19px;
+}
+@media (max-width: 1090px) {
+  #matname {
+    display: none;
+  }
+}
+@media (max-width: 930px) {
+  #layers span,
+  #layers svg:last-child,
+  #material svg {
+    display: none;
+  }
+  .viewtools {
+    gap: 0;
+  }
+  .tools {
+    gap: 5px;
+  }
+}
+@media (max-width: 810px) {
+  #compare button {
+    padding: 0 7px;
+  }
+  #axes {
+    width: 54px;
+    height: 54px;
+  }
+}
+@media (max-width: 560px) {
+  #compare {
+    max-width: calc(100% - 20px);
+  }
+  #compare button {
+    padding: 0 clamp(3px, 1.3vw, 7px);
+    font-size: clamp(10px, 2.85vw, 11.5px);
+  }
+  #compare,
+  #leave-mask {
+    left: 10px;
+    bottom: 10px;
+  }
+  .brush-body {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .brush-body label {
+    margin: 8px 0;
+  }
+  .brush-body p {
+    display: none;
+  }
+  .brush-dialog {
+    padding: 13px;
+  }
+  .brush-body #apply-brush {
+    margin-top: 10px;
+  }
+  #camera {
+    min-width: 26px;
+  }
+}
+@media (max-width: 395px) {
+  #recenter {
+    display: none;
+  }
+  #axes {
+    display: none;
+  }
+  .tools {
+    gap: 3px;
+  }
+}
+@media (min-width: 900px) and (min-height: 660px) {
+  #main.has-masks {
+    --graph: clamp(270px, 41vh, 470px);
+  }
+}

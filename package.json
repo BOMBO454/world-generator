@@ -8,7 +8,7 @@
     "dev": "vite --host 127.0.0.1 --port 4183 --strictPort",
     "build": "vite build",
     "deploy": "npm run build && gh-pages -d dist --nojekyll",
-    "qa": "node qa/editor.mjs && node qa/browser.mjs",
+    "qa": "node qa/editor.mjs && node qa/browser.mjs && node qa/simulation.mjs && node qa/nested.mjs && node qa/weather.mjs",
     "test": "node --test",
     "mcp": "node mcp/server.js"
   },

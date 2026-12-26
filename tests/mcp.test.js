@@ -31,6 +31,11 @@ test('MCP edits a graph atomically and round-trips JSON and 16-bit heights via s
   const catalog = value(await call('catalog'))
   assert.ok(catalog.presets.length)
   assert.ok(catalog.specs.noise)
+  const sea = value(await call('render', { size: 256, field: 'ocean' }))
+  assert.equal(sea.max, 1)
+  assert.equal(sea.min, 0)
+  value(await call('open', { index: 7 }))
+  assert.ok(value(await call('render', { size: 256, targetId: 'sediment', field: 'sediment' })).max > 0)
   const base = value(await call('open', { index: 0 }))
   const graph = value(
     await call('edit', {
@@ -60,7 +65,7 @@ test('MCP edits a graph atomically and round-trips JSON and 16-bit heights via s
   assert.ok((await call('save', stem)).isError)
   const project = JSON.parse(await readFile(saved.path, 'utf8'))
   const share = new URL(saved.url)
-  assert.equal(share.origin + share.pathname, 'https://bombo454.github.io/world-generator/')
+  assert.equal(share.origin + share.pathname, 'http://127.0.0.1:4183/')
   assert.match(share.hash, /^#project=[a-zA-Z0-9_-]+$/)
   assert.deepEqual(JSON.parse(Buffer.from(share.hash.slice(9), 'base64url').toString('utf8')), project)
   assert.deepEqual(value(await call('open', { project })), graph)
@@ -73,4 +78,22 @@ test('MCP edits a graph atomically and round-trips JSON and 16-bit heights via s
   assert.equal(png[25], 0)
   const removed = value(await call('edit', { edits: [{ op: 'remove', id: 'my_noise' }] }))
   assert.deepEqual(removed.nodes.find((n) => n.id === 'my_blend').inputs.slice(0, 2), [null, null])
+  value(await call('open', { index: 5 }))
+  assert.ok(value(await call('render', { size: 256, field: 'lakes' })).max > 0)
+  assert.ok(value(await call('render', { size: 256, targetId: 'evolution', field: 'wear' })).max > 0)
+  assert.ok((await call('render', { size: 256, targetId: 'evolution', field: 'lakes' })).isError)
+  const mask = value(
+    await call('edit', {
+      edits: [
+        { op: 'add', type: 'paint', id: 'local' },
+        {
+          op: 'paint',
+          id: 'local',
+          strokes: [{ radius: 0.12, hardness: 0.5, opacity: 1, erase: false, points: [0.4, 0.4, 0.5, 0.5] }],
+        },
+        { op: 'connect', from: 'local', to: 'lakes', slot: 2 },
+      ],
+    }),
+  )
+  assert.equal(mask.nodes.find((n) => n.id === 'local').strokes[0].points.length, 4)
 })

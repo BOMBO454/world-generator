@@ -1,3 +1,5 @@
+import { projectLinkBytes } from './graph.js'
+
 const db = new Promise((resolve, reject) => {
   const req = indexedDB.open('strata-v1', 1)
   req.onupgradeneeded = () => req.result.createObjectStore('projects')
@@ -24,7 +26,7 @@ export async function save(p) {
 export function fromHash() {
   const value = new URLSearchParams(location.hash.slice(1)).get('project')
   if (!value) return null
-  if (value.length > 10000) throw Error('Слишком длинная ссылка')
+  if (value.length > Math.ceil((projectLinkBytes * 4) / 3)) throw Error('Слишком длинная ссылка')
   const data = atob(value.replaceAll('-', '+').replaceAll('_', '/'))
   return JSON.parse(new TextDecoder().decode(Uint8Array.from(data, (c) => c.charCodeAt(0))))
 }

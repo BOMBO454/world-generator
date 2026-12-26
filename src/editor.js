@@ -1,15 +1,30 @@
-import { $, $$, icon, info } from './ui.js'
+import { $, $$, icon, info, escape } from './ui.js'
 import { specs } from './engine.js'
 
 const W = 148,
   H = 132
+const portStep = 24
+const owner = (ref) => ref?.split(':')[0]
+const width = (node) => (node.type === 'group' ? 172 : W)
+const rows = (n) => Math.max(n.inputs.length, 1 + (n.outlets?.length ?? 0))
+const height = (n) => (n.type === 'group' ? Math.max(H, 96 + rows(n) * portStep) : H)
+const groupPortY = (n, index) => height(n) - 17 - (rows(n) - index - 1) * portStep
+const inputY = (n, i) =>
+  n.type === 'group' ? groupPortY(n, i) : H / 2 + (i - (n.inputs.length - 1) / 2) * 27
+const outletColors = ['#70c8ec', '#b8a0f3', '#83d7a2', '#f1bf6d']
+function outputPort(node, ref) {
+  const index = ref === node.id ? 0 : 1 + (node.outlets?.findIndex((p) => ref === node.id + ':' + p.id) ?? -1)
+  return {
+    y: node.type === 'group' ? groupPortY(node, index) : H / 2,
+    color: index ? outletColors[(index - 1) % outletColors.length] : info[node.type][2],
+  }
+}
 const path = (ax, ay, bx, by) => {
   const d = Math.min(180, Math.max(28, Math.abs(bx - ax) * 0.52))
   return 'M' + ax + ' ' + ay + ' C' + (ax + d) + ' ' + ay + ' ' + (bx - d) + ' ' + by + ' ' + bx + ' ' + by
 }
-const top = (n, i) => H / 2 + (i - (n.inputs.length - 1) / 2) * 30
 
-export function editor({ get, active, select, act, menu, add, showOutput, notify }) {
+export function editor({ get, active, select, act, menu, add, showOutput, notify, onOpen }) {
   const box = $('#board'),
     layer = $('#nodes'),
     wires = $('#wires')
@@ -21,19 +36,23 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
     pending = null,
     thumbs = new Map()
   const lookup = (id) => get().nodes.find((n) => n.id === id)
+  const expanded = () => document.body.classList.contains('graph-full')
   const local = (x, y) => {
     const r = box.getBoundingClientRect()
     return [(x - r.left - tx) / zoom, (y - r.top - ty) / zoom]
   }
   function transform() {
     layer.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + zoom + ')'
-    box.style.backgroundSize = 20 * zoom + 'px ' + 20 * zoom + 'px'
+    const interval = Math.max(10, 20 * zoom)
+    box.style.backgroundSize = interval + 'px ' + interval + 'px'
     box.style.backgroundPosition = tx + 'px ' + ty + 'px'
+    layer.classList.toggle('overview', zoom < 0.88)
+    layer.style.setProperty('--label-size', Math.max(12, Math.min(18, 11.5 / zoom)) + 'px')
     $('#zoom').textContent = Math.round(zoom * 100) + '%'
   }
   function scale(next, x = box.clientWidth / 2, y = box.clientHeight / 2) {
     auto = false
-    const z = Math.max(0.24, Math.min(2, next))
+    const z = Math.max(0.05, Math.min(2, next))
     tx = x - ((x - tx) * z) / zoom
     ty = y - ((y - ty) * z) / zoom
     zoom = z
@@ -41,15 +60,17 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
   }
   function fit(forceFull = false) {
     const { nodes } = get()
-    if (!box.clientWidth || !box.clientHeight) return
+    if (!nodes.length || !box.clientWidth || !box.clientHeight) return
     const xs = nodes.map((n) => n.x),
       ys = nodes.map((n) => n.y)
     const x = Math.min(...xs),
       y = Math.min(...ys)
-    const w = Math.max(...xs) + W - x,
-      h = Math.max(...ys) + H - y
-    zoom = Math.max(0.05, Math.min(1.16, (box.clientWidth - 72) / w, (box.clientHeight - 44) / h))
-    if (box.clientWidth < 600 && zoom < 0.74 && !forceFull) zoom = 0.74
+    const w = Math.max(...nodes.map((n) => n.x + width(n))) - x,
+      h = Math.max(...nodes.map((n) => n.y + height(n))) - y
+    const padX = expanded() ? 36 : 72
+    const padY = expanded() ? 36 : 44
+    zoom = Math.max(0.05, Math.min(1.16, (box.clientWidth - padX) / w, (box.clientHeight - padY) / h))
+    if (box.clientWidth < 600 && zoom < 0.74 && !forceFull && !expanded()) zoom = 0.74
     tx = (box.clientWidth - w * zoom) / 2 - x * zoom
     ty = (box.clientHeight - h * zoom) / 2 - y * zoom
     auto = true
@@ -57,14 +78,16 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
   }
   function curves(pos) {
     let html = ''
-    for (const n of get().nodes)
-      n.inputs.forEach((id, i) => {
-        const source = lookup(id)
+    const byId = new Map(get().nodes.map((n) => [n.id, n]))
+    for (const n of byId.values())
+      n.inputs.forEach((ref, i) => {
+        const source = byId.get(owner(ref))
         if (!source) return
-        const d = path(source.x + W, source.y + H / 2, n.x, n.y + top(n, i))
+        const out = outputPort(source, ref)
+        const d = path(source.x + width(source), source.y + out.y, n.x, n.y + inputY(n, i))
         html +=
           '<path stroke="' +
-          info[source.type][2] +
+          out.color +
           '" d="' +
           d +
           '"/><path class="hit" data-id="' +
@@ -76,12 +99,14 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
           '"><title>Двойной щелчок — удалить связь</title></path>'
       })
     if (pending && pos) {
-      const n = lookup(pending.id),
+      const n = byId.get(pending.id),
         i = pending.i
       if (n)
         html +=
           '<path stroke="#fff" stroke-dasharray="6 4" d="' +
-          (i < 0 ? path(n.x + W, n.y + H / 2, ...pos) : path(...pos, n.x, n.y + top(n, i))) +
+          (i < 0
+            ? path(n.x + width(n), n.y + outputPort(n, pending.ref).y, ...pos)
+            : path(...pos, n.x, n.y + inputY(n, i))) +
           '"/>'
     }
     wires.innerHTML = html
@@ -94,57 +119,78 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
     }
   }
   function highlight() {
+    const output = get().output
     for (const el of $$('.node')) {
       el.classList.toggle('selected', el.dataset.id === active())
-      el.classList.toggle('shown', el.dataset.id === get().output)
+      el.classList.toggle('shown', el.dataset.id === owner(output))
     }
+    for (const out of $$('.group .out')) out.classList.toggle('preview-port', out.dataset.ref === output)
   }
   function render(forceFit = false) {
     pending = null
     $$('.node').forEach((el) => el.remove())
-    for (const n of get().nodes) {
+    const { nodes, inputNames } = get()
+    const byId = new Map(nodes.map((n) => [n.id, n]))
+    for (const n of nodes) {
       const el = document.createElement('article')
       const [name, glyph, col, desc] = info[n.type]
+      const group = n.type === 'group'
+      const label = n.label?.trim() || name
+      const hint = (label !== name ? label + ' · ' : '') + name + ' — ' + desc
       el.dataset.id = n.id
-      el.className = 'node'
-      el.style.cssText =
-        'left:' + n.x + 'px;top:' + n.y + 'px;--color:' + col + ';width:' + W + 'px;height:' + H + 'px'
-      const port = (i, label, y, color) =>
-        '<button class="port ' +
-        (i < 0 ? 'out' : 'in') +
-        '" data-slot="' +
-        i +
-        '" style="top:' +
-        y +
-        'px;--pin:' +
-        color +
-        '" aria-label="' +
-        label +
-        '" title="' +
-        label +
-        '"></button>'
+      el.className = group ? 'node group' : 'node'
+      el.classList.toggle('named', label !== name)
+      el.style.cssText = `left:${n.x}px;top:${n.y}px;--color:${col};width:${width(n)}px;height:${height(n)}px`
+      if (group) el.style.setProperty('--ports-height', rows(n) * portStep + 8 + 'px')
+      const names = inputNames?.get(n.id) ?? n.inputNames ?? []
+      const port = (slot, text, y, color, ref) => {
+        const label = escape(text)
+        const cls = ref ? 'out' : 'in pin-' + (specs[n.type].inputs[slot] ?? 'Height')
+        return `<button class="port ${cls}" data-slot="${slot}" ${ref ? 'data-ref="' + escape(ref) + '"' : ''}
+          style="top:${y}px;--pin:${color}" aria-label="${label}" title="${label}">${group ? '<span>' + label + '</span>' : ''}</button>`
+      }
+      const inputPins = n.inputs.map((ref, i) => {
+        const kind = specs[n.type].inputs[i]
+        const text = group
+          ? (names[i] ?? 'Вход ' + (i + 1))
+          : ({
+              Height: 'Высота',
+              Mask: 'Маска влияния',
+              Rain: 'Зона дождя',
+              Base: 'Основная маска',
+              Simulation: 'Узел симуляции',
+            }[kind] ?? kind)
+        const source = byId.get(owner(ref))
+        const color = source
+          ? outputPort(source, ref).color
+          : ({ Rain: '#58c0f5', Mask: '#66c8d6' }[kind] ?? '#858890')
+        return port(i, text, inputY(n, i), color)
+      })
+      const outputPins = [
+        { ref: n.id, name: group ? (n.outputName ?? 'Рельеф') : 'Выход' },
+        ...(n.outlets ?? []).map((p) => ({ ref: n.id + ':' + p.id, name: p.name })),
+      ].map(({ ref, name }, i) => {
+        const out = outputPort(n, ref)
+        return port(-1 - i, name, out.y, out.color, ref)
+      })
       el.innerHTML =
         '<header title="' +
-        desc +
+        escape(hint) +
         '">' +
         icon(glyph, 16) +
         '<strong>' +
-        name +
+        escape(label) +
         '</strong></header>' +
+        (group
+          ? '<button class="open-group" title="Открыть группу" aria-label="Открыть группу">' +
+            icon('ChevronDown', 15) +
+            '</button>'
+          : '') +
         '<canvas width="180" height="180"></canvas><button class="eye" aria-label="Показать результат" title="Показать в окне и использовать для экспорта">' +
         icon('Eye', 14) +
         '</button>' +
-        n.inputs
-          .map((src, i) =>
-            port(
-              i,
-              { Height: 'Высота', Mask: 'Маска' }[specs[n.type].inputs[i]] || specs[n.type].inputs[i],
-              top(n, i),
-              src ? info[lookup(src).type][2] : '#858890',
-            ),
-          )
-          .join('') +
-        port(-1, 'Выход', H / 2, col)
+        inputPins.join('') +
+        outputPins.join('')
       layer.append(el)
     }
     curves()
@@ -165,11 +211,11 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
     cancel()
     if (a.i < 0 === b.i < 0) return notify('Соедините выход справа со входом слева')
     const [src, dest] = a.i < 0 ? [a, b] : [b, a]
-    act((p) => (p.nodes.find((n) => n.id === dest.id).inputs[dest.i] = src.id))
+    act((p) => (p.nodes.find((n) => n.id === dest.id).inputs[dest.i] = src.ref))
   }
-  const pin = (e) => ({ id: e.closest('.node').dataset.id, i: +e.dataset.slot })
+  const pin = (e) => ({ id: e.closest('.node').dataset.id, i: +e.dataset.slot, ref: e.dataset.ref })
   box.addEventListener('pointerdown', (e) => {
-    if (e.button === 2 || e.target.closest('.eye')) return
+    if (e.button === 2 || e.target.closest('.eye, .open-group')) return
     const port = e.target.closest('.port'),
       node = e.target.closest('.node')
     if (port) {
@@ -249,13 +295,17 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
     cancel()
   }
   box.onclick = (e) => {
+    const open = e.target.closest('.open-group')
+    if (open) return onOpen?.(open.closest('.node').dataset.id)
     const eye = e.target.closest('.eye')
     if (eye) showOutput(eye.closest('.node').dataset.id)
   }
   box.ondblclick = (e) => {
     const wire = e.target.closest('.hit'),
       node = e.target.closest('.node')
+    if (e.target.closest('.eye, .open-group, .port')) return
     if (wire) disconnect(wire.dataset.id, +wire.dataset.slot)
+    else if (node && lookup(node.dataset.id)?.type === 'group') onOpen?.(node.dataset.id)
     else if (node) showOutput(node.dataset.id)
     else add(e, local(e.clientX, e.clientY))
   }
@@ -284,8 +334,29 @@ export function editor({ get, active, select, act, menu, add, showOutput, notify
   $('#zplus').onclick = () => scale(zoom * 1.16)
   $('#zminus').onclick = () => scale(zoom / 1.16)
   $('#fit').onclick = $('#zoom').onclick = () => fit(true)
+  const expandButton = $('#graph-expand')
+  expandButton.setAttribute('aria-controls', 'graph')
+  expandButton.setAttribute('aria-expanded', 'false')
+  function setExpanded(value) {
+    if (value === expanded()) return
+    cancel()
+    document.body.classList.toggle('graph-full', value)
+    expandButton.title = value ? 'Вернуться к сцене (Esc)' : 'Развернуть граф'
+    expandButton.setAttribute('aria-label', expandButton.title)
+    expandButton.setAttribute('aria-expanded', String(value))
+    expandButton.innerHTML = icon(value ? 'Minimize' : 'Maximize')
+    fit()
+  }
+  expandButton.onclick = () => setExpanded(!expanded())
+  $('#graph-open-panel').onclick = () => document.body.classList.remove('no-panel')
+  window.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !expanded() || document.querySelector('dialog[open], #popup:not([hidden])'))
+      return
+    event.stopImmediatePropagation()
+    setExpanded(false)
+  })
   new ResizeObserver(() => {
     if (auto) fit()
   }).observe(box)
-  return { fit, render, paint, highlight, cancel }
+  return { fit, render, paint, highlight, cancel, setExpanded }
 }
