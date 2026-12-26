@@ -1,0 +1,9 @@
+node_modules/
+dist/
+outputs/
+.codegraph/
+.cursor/rules/codegraph.mdc
+.playwright-cli/
+.local/
+*.log
+.env*
